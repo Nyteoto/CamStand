@@ -17,10 +17,16 @@
  *   EN=GP3(LOW=on)  MS1=GP2  MS2=GP6  DIAG=GP4  DIR=GP27  STEP=GP26   (GP7 unused)
  *   PDN_UART is one chip pin broken out to two pads ("PDN" + "USART", same node):
  *     GP0 (UART0 TX) -> 1k series -> PDN/USART node ;  GP1 (UART0 RX) -> node direct.
+ *
+ * AS5600 magnetic encoder (closed-loop position-of-record), I2C0:
+ *   SDA=GP8  SCL=GP9  VCC=3.3V  GND=GND  DIR=GND (fix count direction)
+ *   Diametric magnet centered on the shaft end, ~0.5-3mm from the chip face.
+ *   Single-turn absolute (12-bit, 4096/rev); multiturn tracked in software here.
  */
 
 #include <Arduino.h>
 #include <TMCStepper.h>
+#include <Wire.h>
 
 // ---- Pin map (new Pico circuit) ----
 constexpr uint8_t PIN_EN     = 3;   // EN     active LOW
@@ -32,6 +38,15 @@ constexpr uint8_t PIN_DIAG   = 4;   // DIAG   driver status / stallGuard out
 constexpr uint8_t PIN_DIR    = 27;   // DIR
 constexpr uint8_t PIN_STEP   = 26;   // STEP
 // UART0: TX=GP0 (default), RX=GP1 (default) -> Serial1
+
+// ---- AS5600 encoder (I2C0 on GP8/GP9) ----
+constexpr uint8_t PIN_SDA = 8;
+constexpr uint8_t PIN_SCL = 9;
+constexpr uint8_t AS5600_ADDR      = 0x36;
+constexpr uint8_t AS5600_RAW_ANGLE = 0x0C;  // 12-bit, unfiltered (0x0C hi, 0x0D lo)
+constexpr uint8_t AS5600_STATUS    = 0x0B;  // MD=bit5 ML=bit4 MH=bit3
+constexpr uint8_t AS5600_AGC       = 0x1A;  // gain: mid-range = good magnet gap
+constexpr int32_t ENC_CPR          = 4096;  // counts per revolution
 
 // ---- TMC config ----
 constexpr uint8_t  TMC_ADDR = 0b00;     // MS1/MS2 both LOW
@@ -61,9 +76,55 @@ uint32_t stepIntervalUs = 0;   // derived from targetRpm
 uint32_t lastStepUs     = 0;
 uint32_t lastReportMs   = 0;
 
+// ---- Position state ----
+long     stepPos     = 0;      // signed COMMANDED microstep position (multiturn)
+long     encTurns    = 0;      // software multiturn accumulator for the encoder
+uint16_t encLastRaw  = 0;      // last raw count, for wrap detection
+int32_t  encZero     = 0;      // counts captured at "home" (z command)
+long     stepZero    = 0;      // commanded microsteps captured at "home"
+bool     encPresent  = false;  // magnet detected at boot?
+bool     encLog      = false;  // stream position?
+uint32_t lastEncUs   = 0;      // throttle for encoder sampling
+uint32_t lastEncLogMs= 0;
+
 void recomputeInterval() {
   stepIntervalUs = (uint32_t)(60000000.0f / (targetRpm * STEPS_PER_REV));
 }
+
+// ---- AS5600 helpers ----
+uint16_t as5600Read12(uint8_t reg) {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFFFF;   // NACK / not present
+  if (Wire.requestFrom(AS5600_ADDR, (uint8_t)2) != 2) return 0xFFFF;
+  uint16_t hi = Wire.read(), lo = Wire.read();
+  return ((hi << 8) | lo) & 0x0FFF;
+}
+uint8_t as5600Read8(uint8_t reg) {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFF;
+  if (Wire.requestFrom(AS5600_ADDR, (uint8_t)1) != 1) return 0xFF;
+  return Wire.read();
+}
+
+// Sample the encoder and fold single-turn wraps into encTurns. Throttled so it
+// never blocks the step ISR-substitute in loop(); at our speeds 2ms sampling is
+// far faster than half a turn, so wrap detection can't miss a revolution.
+void updateEncoder() {
+  if (micros() - lastEncUs < 2000) return;
+  lastEncUs = micros();
+  uint16_t raw = as5600Read12(AS5600_RAW_ANGLE);
+  if (raw == 0xFFFF) return;                  // skip a bad read, don't corrupt turns
+  int diff = (int)raw - (int)encLastRaw;
+  if (diff < -ENC_CPR / 2) encTurns++;        // wrapped 4095->0 going forward
+  else if (diff > ENC_CPR / 2) encTurns--;    // wrapped 0->4095 going backward
+  encLastRaw = raw;
+}
+
+int32_t  encoderCounts()  { return encTurns * ENC_CPR + encLastRaw; }
+float    encoderDegrees() { return (encoderCounts() - encZero) * (360.0f / ENC_CPR); }
+float    commandedDegrees(){ return (stepPos - stepZero) * (360.0f / STEPS_PER_REV); }
 
 void applyCurrent() {
   driver.rms_current(runCurrent, HOLD_MULT);
@@ -171,6 +232,9 @@ void printHelp() {
   Serial.println(F("  c <mA>     set run current (e.g. c 600)"));
   Serial.println(F("  0 / 1      stealthChop / spreadCycle"));
   Serial.println(F("  t          toggle 1s thermal/status log"));
+  Serial.println(F("  a          read encoder + magnet health now"));
+  Serial.println(F("  n          toggle encoder/position stream"));
+  Serial.println(F("  z          set HOME here (zero commanded + encoder)"));
   Serial.println(F("  i          print status now"));
   Serial.println(F("  h / ?      this help\n"));
 }
@@ -224,6 +288,27 @@ void handleLine(char *line) {
     case '0': spread = false; driver.en_spreadCycle(false); Serial.println(F(">> stealthChop")); break;
     case '1': spread = true;  driver.en_spreadCycle(true);  Serial.println(F(">> spreadCycle")); break;
     case 't': thermalLog = !thermalLog; Serial.print(F(">> thermal log ")); Serial.println(thermalLog ? F("ON") : F("OFF")); break;
+    case 'a': {                          // read encoder + magnet health now
+      uint16_t raw = as5600Read12(AS5600_RAW_ANGLE);
+      uint8_t  st  = as5600Read8(AS5600_STATUS);
+      uint8_t  agc = as5600Read8(AS5600_AGC);
+      if (raw == 0xFFFF || st == 0xFF) { Serial.println(F(">> encoder: NO RESPONSE (check SDA/SCL/3V3/GND)")); break; }
+      Serial.print(F(">> enc raw=")); Serial.print(raw);
+      Serial.print(F(" ang=")); Serial.print(raw * (360.0f / ENC_CPR), 2);
+      Serial.print(F("  total_deg=")); Serial.print(encoderDegrees(), 2);
+      Serial.print(F("  commanded_deg=")); Serial.print(commandedDegrees(), 2);
+      Serial.print(F("  err=")); Serial.print(encoderDegrees() - commandedDegrees(), 2);
+      Serial.print(F("  | MD=")); Serial.print((st >> 5) & 1);   // magnet detected
+      Serial.print(F(" ML=")); Serial.print((st >> 4) & 1);      // too weak / far
+      Serial.print(F(" MH=")); Serial.print((st >> 3) & 1);      // too strong / close
+      Serial.print(F(" AGC=")); Serial.println(agc);
+      break;
+    }
+    case 'n': encLog = !encLog; Serial.print(F(">> encoder log ")); Serial.println(encLog ? F("ON") : F("OFF")); break;
+    case 'z':                            // set HOME: zero both commanded and measured here
+      stepZero = stepPos; encZero = encoderCounts();
+      Serial.println(F(">> HOME set (commanded & encoder zeroed here)"));
+      break;
     case 'i': printStatus(); break;
     case 'h': case '?': printHelp(); break;
     case '\0': break;  // empty line
@@ -301,6 +386,21 @@ void setup() {
 
   calibrateDriver();
 
+  // ---- AS5600 encoder on I2C0 (GP8/GP9) ----
+  Wire.setSDA(PIN_SDA);
+  Wire.setSCL(PIN_SCL);
+  Wire.begin();
+  Wire.setClock(400000);
+  delay(5);
+  uint8_t est = as5600Read8(AS5600_STATUS);
+  encPresent = (est != 0xFF) && ((est >> 5) & 1);   // MD bit
+  encLastRaw = as5600Read12(AS5600_RAW_ANGLE);
+  if (encLastRaw == 0xFFFF) encLastRaw = 0;
+  Serial.print(F("AS5600 encoder: "));
+  if (est == 0xFF)        Serial.println(F("NO RESPONSE - check SDA=GP8 SCL=GP9, 3V3, GND."));
+  else if (!encPresent)   Serial.println(F("present but NO MAGNET detected (MD=0) - check magnet gap/centering."));
+  else                    Serial.println(F("OK - magnet detected. Use 'a' to read, 'n' to stream, 'z' to home."));
+
   printStatus();
   printHelp();
   Serial.println(F("Safe state: motor DISABLED & stopped. Type 'e' then 'r' to spin."));
@@ -308,6 +408,7 @@ void setup() {
 
 void loop() {
   pollSerial();
+  updateEncoder();   // throttled inside; keeps multiturn accumulator current
 
   // Non-blocking step generation so Serial stays responsive while spinning.
   if (energized && (running || stepsLeft > 0)) {
@@ -317,6 +418,7 @@ void loop() {
       digitalWrite(PIN_STEP, HIGH);
       delayMicroseconds(3);
       digitalWrite(PIN_STEP, LOW);
+      stepPos += dirForward ? 1 : -1;          // track commanded position
       if (stepsLeft > 0 && --stepsLeft == 0)
         Serial.println(F(">> move complete"));
     }
@@ -333,5 +435,14 @@ void loop() {
     Serial.print(F(" otpw=")); Serial.print(st & 0x1);          // bit 0
     Serial.print(F(" ot=")); Serial.print((st >> 1) & 0x1);     // bit 1
     Serial.print(F(" DRV_STATUS=0x")); Serial.println(st, HEX);
+  }
+
+  if (encLog && millis() - lastEncLogMs >= 200) {
+    lastEncLogMs = millis();
+    float cmd = commandedDegrees(), enc = encoderDegrees();
+    Serial.print(F("pos cmd=")); Serial.print(cmd, 2);
+    Serial.print(F("deg enc=")); Serial.print(enc, 2);
+    Serial.print(F("deg err=")); Serial.print(enc - cmd, 2);
+    Serial.print(F("deg raw=")); Serial.println(encLastRaw);
   }
 }
